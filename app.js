@@ -17,8 +17,17 @@ async function api(path, options = {}) {
   const res = await fetch(`${API_BASE}${path}`, options);
   if (!res.ok) {
     let msg = res.statusText;
-    try { const j = await res.json(); msg = j.detail || msg; } catch (e) {}
-    throw new Error(msg);
+    let detailObj = null;
+    try {
+      const j = await res.json();
+      detailObj = j.detail;
+      if (typeof j.detail === "string") msg = j.detail;
+      else if (j.detail && j.detail.message) msg = j.detail.message;
+    } catch (e) {}
+    const err = new Error(msg);
+    err.status = res.status;
+    err.detail = detailObj;
+    throw err;
   }
   const ct = res.headers.get("content-type") || "";
   if (ct.includes("application/json")) return res.json();
@@ -183,25 +192,27 @@ function renderAiMatches(data) {
 
   const header = document.createElement("div");
   header.className = "schema-summary";
-  header.textContent = `✨ AI identified ${data.matches.length} semantic column mapping${data.matches.length > 1 ? "s" : ""}${data.domain_detected ? ` (Domain: ${data.domain_detected})` : ""}`;
+  header.textContent = `✨ AI identified ${data.matches.length} semantic column mapping${data.matches.length > 1 ? "s" : ""}${data.domain_detected ? ` (Domain: ${data.domain_detected})` : ""} — select which mappings to approve:`;
   resBox.appendChild(header);
 
-  const renamesToApply = [];
-
-  data.matches.forEach(m => {
+  data.matches.forEach((m, idx) => {
     const card = document.createElement("div");
     card.className = "ai-match-card";
+    const confPct = Math.round((m.confidence || 0.9) * 100);
+    const defaultChecked = (m.confidence ?? 0.9) >= 0.75 ? "checked" : "";
 
     let mappingLines = "";
     for (const [fname, col] of Object.entries(m.columns_by_file || {})) {
       mappingLines += `<div><strong>${fname}</strong> → <code>${col}</code></div>`;
-      renamesToApply.push({ file: fname, old_name: col, new_name: m.canonical_name });
     }
 
     card.innerHTML = `
       <div class="ai-match-header">
-        <span class="ai-match-title">Canonical: <code>${m.canonical_name}</code></span>
-        <span class="ai-match-conf">${Math.round((m.confidence || 0.9) * 100)}% match</span>
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+          <input type="checkbox" class="ai-match-checkbox" data-match-idx="${idx}" ${defaultChecked}>
+          <span class="ai-match-title">Canonical: <code>${m.canonical_name}</code></span>
+        </label>
+        <span class="ai-match-conf">${confPct}% match</span>
       </div>
       <div class="ai-match-reason">${m.reason || "Semantic synonym identified across files."}</div>
       <div class="ai-match-mapping">${mappingLines}</div>
@@ -212,12 +223,32 @@ function renderAiMatches(data) {
   const actionsBar = document.createElement("div");
   actionsBar.className = "ai-actions-bar";
   actionsBar.innerHTML = `
-    <button class="btn primary" id="applyAllAiRenamesBtn">✓ Apply All Standardized Names</button>
-    <span class="muted">Standardizes column headers across all files so they merge automatically.</span>
+    <button class="btn primary" id="applyAllAiRenamesBtn">✓ Apply Selected Standardized Names</button>
+    <span class="muted">Only checked mappings are applied (Human-in-the-Loop approval).</span>
   `;
   resBox.appendChild(actionsBar);
 
   $("#applyAllAiRenamesBtn")?.addEventListener("click", async () => {
+    const selectedRenames = [];
+    $all(".ai-match-checkbox:checked").forEach(cb => {
+      const m = data.matches[Number(cb.dataset.matchIdx)];
+      if (!m) return;
+      for (const [fname, col] of Object.entries(m.columns_by_file || {})) {
+        selectedRenames.push({
+          file: fname,
+          old_name: col,
+          new_name: m.canonical_name,
+          confidence: m.confidence ?? 0.9,
+          human_approved: true,
+        });
+      }
+    });
+
+    if (selectedRenames.length === 0) {
+      alert("Select at least one column mapping checkbox to apply.");
+      return;
+    }
+
     const applyBtn = $("#applyAllAiRenamesBtn");
     applyBtn.disabled = true;
     applyBtn.textContent = "Applying Renames…";
@@ -225,9 +256,9 @@ function renderAiMatches(data) {
       await api(`/api/llm/apply-renames/${state.sessionId}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ renames: renamesToApply })
+        body: JSON.stringify({ renames: selectedRenames })
       });
-      alert(`Standardized ${renamesToApply.length} columns to canonical names!`);
+      alert(`Standardized ${selectedRenames.length} approved columns to canonical names!`);
       await runAnalysis();
       populateMergeSelectors();
       renderConflicts();
@@ -349,6 +380,66 @@ $("#mergeOp").addEventListener("change", () => {
   $("#joinKeysRow").classList.toggle("hidden", $("#mergeOp").value !== "join");
 });
 
+async function executeMerge(body) {
+  const status = $("#mergeStatus");
+  const conflictBox = $("#unitConflictBox");
+  status.textContent = "Merging…";
+  try {
+    const res = await api(`/api/merge/${state.sessionId}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    conflictBox.classList.add("hidden");
+    conflictBox.innerHTML = "";
+    state.uploadedFiles.push(res.new_file);
+    status.textContent = `✓ Created ${res.new_file.filename} (${res.new_file.rows} rows × ${res.new_file.cols} cols)`;
+    populateMergeSelectors();
+    await runAnalysis();
+  } catch (err) {
+    status.textContent = "";
+    if (err.status === 409 && err.detail && err.detail.unit_conflicts) {
+      renderUnitConflicts(body, err.detail.unit_conflicts);
+    } else {
+      alert("Merge failed: " + err.message);
+    }
+  }
+}
+
+function renderUnitConflicts(baseBody, conflicts) {
+  const box = $("#unitConflictBox");
+  box.classList.remove("hidden");
+  box.innerHTML = `<strong>⚠ Measurement Unit Mismatch Detected</strong><p class="muted" style="margin:4px 0 10px;">Choose a valid action for each conflicting column before merging:</p>`;
+
+  conflicts.forEach(c => {
+    const row = document.createElement("div");
+    row.style.marginBottom = "10px";
+    const opts = c.available_actions.map(a => `<option value="${a.action}">${a.label}</option>`).join("");
+    row.innerHTML = `
+      <div style="font-size:0.9rem;margin-bottom:4px;">
+        <strong>${c.base_name}</strong>: <code>${c.col_a}</code> (${c.unit_a}) vs <code>${c.col_b}</code> (${c.unit_b})
+        ${!c.convertible ? `<span class="muted"> — non-convertible units</span>` : ""}
+      </div>
+      <select class="unit-resolution-select" data-base-key="${c.base_key}" style="width:100%;padding:6px;">
+        ${opts}
+      </select>
+    `;
+    box.appendChild(row);
+  });
+
+  const confirmBtn = document.createElement("button");
+  confirmBtn.className = "btn primary";
+  confirmBtn.textContent = "✓ Confirm Unit Choices & Merge";
+  confirmBtn.addEventListener("click", () => {
+    const unitResolutions = {};
+    box.querySelectorAll(".unit-resolution-select").forEach(sel => {
+      unitResolutions[sel.dataset.baseKey] = sel.value;
+    });
+    executeMerge({ ...baseBody, unit_resolutions: unitResolutions });
+  });
+  box.appendChild(confirmBtn);
+}
+
 $("#mergeBtn").addEventListener("click", async () => {
   const op = $("#mergeOp").value;
   const fileA = $("#mergeFileA").value;
@@ -362,23 +453,7 @@ $("#mergeBtn").addEventListener("click", async () => {
     body.column_b = $("#mergeColB").value;
     body.how = $("#mergeHow").value;
   }
-
-  const status = $("#mergeStatus");
-  status.textContent = "Merging…";
-  try {
-    const res = await api(`/api/merge/${state.sessionId}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    state.uploadedFiles.push(res.new_file);
-    status.textContent = `✓ Created ${res.new_file.filename} (${res.new_file.rows} rows × ${res.new_file.cols} cols)`;
-    populateMergeSelectors();
-    await runAnalysis();
-  } catch (err) {
-    status.textContent = "";
-    alert("Merge failed: " + err.message);
-  }
+  await executeMerge(body);
 });
 
 $("#toPreprocessBtn").addEventListener("click", async () => {
@@ -522,4 +597,8 @@ $("#downloadDataBtn").addEventListener("click", () => {
 
 $("#downloadLogBtn").addEventListener("click", () => {
   window.open(`${API_BASE}/api/download-log/${state.sessionId}`, "_blank");
+});
+
+$("#downloadAuditBtn")?.addEventListener("click", () => {
+  window.open(`${API_BASE}/api/download-audit/${state.sessionId}`, "_blank");
 });

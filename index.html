@@ -105,6 +105,7 @@
             <input type="text" id="mergeName" placeholder="merged_dataset.csv">
             <button class="btn secondary" id="mergeBtn">Merge</button>
           </div>
+          <div id="unitConflictBox" class="hidden" style="margin-top:10px;padding:12px;border:1px solid #f59e0b;border-radius:8px;background:#fffbeb;"></div>
           <p class="muted" id="mergeStatus"></p>
         </div>
 
@@ -155,6 +156,7 @@
           <select id="finalFileSelect"></select>
           <button class="btn primary" id="downloadDataBtn">⬇ Download cleaned data</button>
           <button class="btn secondary" id="downloadLogBtn">⬇ Download transformation log</button>
+          <button class="btn secondary" id="downloadAuditBtn">⬇ Download JSON audit provenance</button>
           <button class="btn ghost" data-back="preprocess">← Back to preprocess another file</button>
         </div>
       </section>

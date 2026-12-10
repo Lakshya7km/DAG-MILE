@@ -16,6 +16,7 @@ import config  # noqa: F401  — loads .env, must be imported FIRST
 import session as sess
 import supabase_storage as storage
 import llm_service
+import units
 from preprocessing import apply_preprocessing, suggest_actions
 from schema import detect_relationships, profile_dataframe
 
@@ -275,6 +276,14 @@ async def upload(files: List[UploadFile] = File(...), session_id: Optional[str] 
 
         sess.add_file(session_id, f.filename, df)
         sess.log(session_id, f.filename, f"File loaded: {df.shape[0]} rows x {df.shape[1]} columns")
+        sess.record_audit(
+            session_id,
+            action="ingest",
+            source_file=f.filename,
+            cells_affected=int(df.shape[0] * df.shape[1]),
+            config={"supabase_backup": bool(supabase_info)},
+            human_approved=True,
+        )
         if supabase_info:
             sess.log(session_id, f.filename,
                      f"☁ Backed up to Supabase Storage: {supabase_info['path']}")
@@ -351,6 +360,7 @@ class MergeBody(BaseModel):
     column_b: Optional[str] = None
     how: Optional[str] = "outer"
     new_name: str
+    unit_resolutions: Optional[dict] = None
 
 
 @app.post("/api/merge/{session_id}")
@@ -363,9 +373,63 @@ def merge(session_id: str, body: MergeBody):
     df_a = sess.get_df(session_id, body.file_a).copy()
     df_b = sess.get_df(session_id, body.file_b).copy()
 
-    # Standardize column headers without unit label mismatches so parameters match 1:1
-    df_a.columns = [standardize_col_name(c, keep_units=False) for c in df_a.columns]
-    df_b.columns = [standardize_col_name(c, keep_units=False) for c in df_b.columns]
+    # Standardize spacing/underscores while PRESERVING units so mismatches are never hidden
+    df_a.columns = [standardize_col_name(c, keep_units=True) for c in df_a.columns]
+    df_b.columns = [standardize_col_name(c, keep_units=True) for c in df_b.columns]
+
+    # Detect unit conflicts across columns sharing the same base feature name
+    unit_conflicts = units.detect_unit_conflicts(
+        df_a, df_b, lambda b: standardize_col_name(b, keep_units=False)
+    )
+    resolutions = body.unit_resolutions or {}
+    unresolved = [c for c in unit_conflicts if c["base_key"] not in resolutions]
+    if unresolved:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": "Measurement unit mismatch detected. Choose a performable action for each conflict before merging.",
+                "unit_conflicts": unresolved,
+            },
+        )
+
+    for conflict in unit_conflicts:
+        choice = resolutions.get(conflict["base_key"])
+        allowed_actions = {a["action"] for a in conflict["available_actions"]}
+        if choice not in allowed_actions:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Action '{choice}' is not performable for '{conflict['base_name']}' ({conflict['unit_a']} vs {conflict['unit_b']}).",
+            )
+        col_a, unit_a = conflict["col_a"], conflict["unit_a"]
+        col_b, unit_b = conflict["col_b"], conflict["unit_b"]
+        if choice == "convert_to_a":
+            df_b[col_b] = units.convert_series(df_b[col_b], unit_b, unit_a)
+            df_b = df_b.rename(columns={col_b: col_a})
+            sess.log(session_id, body.new_name, f"✓ Unit converted in {body.file_b}: '{col_b}' → '{col_a}' ({unit_b} → {unit_a})")
+            sess.record_audit(
+                session_id, action="unit_conversion", source_file=body.file_b,
+                original_col=col_b, canonical_col=col_a, unit=f"{unit_b}->{unit_a}",
+                cells_affected=int(df_b[col_a].notna().sum()),
+                config={"strategy": "convert_to_a"}, human_approved=True,
+            )
+        elif choice == "convert_to_b":
+            df_a[col_a] = units.convert_series(df_a[col_a], unit_a, unit_b)
+            df_a = df_a.rename(columns={col_a: col_b})
+            sess.log(session_id, body.new_name, f"✓ Unit converted in {body.file_a}: '{col_a}' → '{col_b}' ({unit_a} → {unit_b})")
+            sess.record_audit(
+                session_id, action="unit_conversion", source_file=body.file_a,
+                original_col=col_a, canonical_col=col_b, unit=f"{unit_a}->{unit_b}",
+                cells_affected=int(df_a[col_b].notna().sum()),
+                config={"strategy": "convert_to_b"}, human_approved=True,
+            )
+        elif choice == "keep_separate":
+            sess.log(session_id, body.new_name, f"⚠ Unit conflict kept separate: '{col_a}' and '{col_b}'")
+            sess.record_audit(
+                session_id, action="unit_conflict_kept_separate", source_file=f"{body.file_a}+{body.file_b}",
+                original_col=f"{col_a} | {col_b}", canonical_col=f"{col_a} | {col_b}",
+                unit=f"{unit_a} | {unit_b}", cells_affected=0,
+                config={"strategy": "keep_separate"}, human_approved=True,
+            )
 
     if body.operation == "join":
         if not body.column_a or not body.column_b:
@@ -415,6 +479,12 @@ def merge(session_id: str, body: MergeBody):
         note = f"JOIN of {body.file_a} and {body.file_b} on '{col_a}'/'{col_b}' ({body.how}) → {merged.shape[0]} rows"
 
     elif body.operation == "concat":
+        # Preserve source file provenance per row across concatenated files
+        if "source_file" not in df_a.columns:
+            df_a["source_file"] = body.file_a
+        if "source_file" not in df_b.columns:
+            df_b["source_file"] = body.file_b
+
         # Drop rows where Date & Time is missing before concat
         date_col_a = [c for c in df_a.columns if "date" in c.lower() or "time" in c.lower()]
         date_col_b = [c for c in df_b.columns if "date" in c.lower() or "time" in c.lower()]
@@ -425,13 +495,13 @@ def merge(session_id: str, body: MergeBody):
             df_b = df_b[df_b[date_col_b[0]].notna()].copy()
 
         merged = pd.concat([df_a, df_b], axis=0, ignore_index=True)
-        note = f"CONCAT of {body.file_a} and {body.file_b} → {merged.shape[0]} rows"
+        note = f"CONCAT of {body.file_a} and {body.file_b} → {merged.shape[0]} rows (with source_file provenance)"
     else:
         raise HTTPException(400, "operation must be 'join' or 'concat'")
 
-    # Drop rows where ALL measurement columns (non-datetime) are NaN
+    # Drop rows where ALL measurement columns (non-datetime, non-provenance) are NaN
     # These are sensor-off / power-off hours in the original Excel that have a timestamp but no data
-    date_cols_in_merged = [c for c in merged.columns if "date" in c.lower() or "time" in c.lower()]
+    date_cols_in_merged = [c for c in merged.columns if "date" in c.lower() or "time" in c.lower() or c == "source_file"]
     measure_cols = [c for c in merged.columns if c not in date_cols_in_merged]
     if measure_cols:
         before_drop = len(merged)
@@ -442,6 +512,19 @@ def merge(session_id: str, body: MergeBody):
 
     sess.add_file(session_id, body.new_name, merged)
     sess.log(session_id, body.new_name, f"✓ {note}")
+    sess.record_audit(
+        session_id,
+        action=f"merge_{body.operation}",
+        source_file=f"{body.file_a} + {body.file_b}",
+        canonical_col=body.new_name,
+        cells_affected=int(merged.shape[0] * merged.shape[1]),
+        config={
+            "operation": body.operation,
+            "how": body.how if body.operation == "join" else None,
+            "unit_resolutions": resolutions,
+        },
+        human_approved=True,
+    )
 
     return {"status": "ok", "new_file": _file_summary(body.new_name, merged)}
 
@@ -472,6 +555,14 @@ def preprocess(session_id: str, filename: str, body: PreprocessBody):
     sess.set_df(session_id, filename, new_df)
     for line in log_lines:
         sess.log(session_id, filename, line)
+    sess.record_audit(
+        session_id,
+        action="preprocess",
+        source_file=filename,
+        cells_affected=int(new_df.shape[0] * new_df.shape[1]),
+        config=config_data,
+        human_approved=True,
+    )
 
     return {
         "status": "ok",
@@ -514,6 +605,24 @@ def download_log(session_id: str):
     return PlainTextResponse(
         text,
         headers={"Content-Disposition": 'attachment; filename="transformation_log.txt"'},
+    )
+
+
+@app.get("/api/download-audit/{session_id}")
+def download_audit(session_id: str):
+    """Downloads structured JSON audit provenance manifest for the session."""
+    try:
+        s = sess.get_session(session_id)
+    except KeyError:
+        raise HTTPException(404, "Session not found")
+    payload = {
+        "session_id": session_id,
+        "audit_events": s.get("audit_events", []),
+    }
+    return StreamingResponse(
+        iter([json.dumps(payload, indent=2)]),
+        media_type="application/json",
+        headers={"Content-Disposition": 'attachment; filename="audit_provenance.json"'},
     )
 
 
@@ -579,14 +688,28 @@ def llm_apply_renames(session_id: str, body: LLMApplyRenamesBody):
         fname = item.get("file")
         old_col = item.get("old_name")
         new_col = item.get("new_name")
+        conf = item.get("confidence")
+        approved = item.get("human_approved", True)
         if not fname or not old_col or not new_col:
             continue
         try:
             df = sess.get_df(session_id, fname)
             real_col = _find_col(df, old_col)
+            _, orig_unit = units.extract_base_and_unit(real_col)
             df = df.rename(columns={real_col: new_col})
             sess.set_df(session_id, fname, df)
-            sess.log(session_id, fname, f"✓ AI Standardized column: '{real_col}' → '{new_col}'")
+            sess.log(session_id, fname, f"✓ AI Standardized column (HITL approved): '{real_col}' → '{new_col}'")
+            sess.record_audit(
+                session_id,
+                action="llm_schema_rename",
+                source_file=fname,
+                original_col=real_col,
+                canonical_col=new_col,
+                unit=orig_unit,
+                cells_affected=int(len(df)),
+                config={"confidence": conf},
+                human_approved=bool(approved),
+            )
             applied.append({"file": fname, "from": real_col, "to": new_col})
         except Exception as e:
             logger.warning("Could not apply rename %s in %s: %s", old_col, fname, e)
