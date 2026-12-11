@@ -17,32 +17,42 @@
 
 \author{\IEEEauthorblockN{Lakshya Kumar Mandavi}
 \IEEEauthorblockA{\textit{Dept. of Computer Science and Engineering} \\
+\textit{B.Tech 3rd Year} \\
 \textit{IIIT Naya Raipur}\\
 Naya Raipur, India \\
 lakshyam24100@iiitnr.edu.in}
 \and
 \IEEEauthorblockN{Lakshya Patwari}
 \IEEEauthorblockA{\textit{Dept. of Computer Science and Engineering} \\
+\textit{B.Tech 3rd Year} \\
 \textit{IIIT Naya Raipur}\\
 Naya Raipur, India \\
 lakshya24100@iiitnr.edu.in}
 \and
 \IEEEauthorblockN{Parth Sodhan}
 \IEEEauthorblockA{\textit{Dept. of Computer Science and Engineering} \\
+\textit{B.Tech 3rd Year} \\
 \textit{IIIT Naya Raipur}\\
 Naya Raipur, India \\
 parth24100@iiitnr.edu.in}
 \and
 \IEEEauthorblockN{Dr. Satyanarayana Vollala}
-\IEEEauthorblockA{\textit{Assistant Professor, Dept. of CSE} \\
+\IEEEauthorblockA{\textit{Professor, Dept. of Computer Science and Engineering} \\
 \textit{IIIT Naya Raipur}\\
-Naya Raipur, India}
+Naya Raipur, India \\
+Supervisor}
 }
 
 \maketitle
 
 \begin{abstract}
-Real-world tabular datasets exported from healthcare, environmental monitoring, and enterprise systems frequently exhibit structural inconsistencies, including multi-row title banners, embedded unit rows, domain-specific sentinel null tokens, and heterogeneous column naming across sources. Manual scripting for each new dataset requires substantial engineering effort, whereas fully automated cleaning tools obscure transformation decisions behind opaque heuristics and risk unintended data modification. This paper presents PrePro-HITL, a Human-in-the-Loop dataset preparation and multi-source semantic harmonization framework built on a FastAPI backend and an interactive web interface. The primary architectural contribution is the strict separation between semantic schema inference and deterministic numerical preprocessing. PrePro-HITL integrates asynchronous raw-file backup via Supabase Storage, structural parsing and quality profiling, Large Language Model (LLM) reasoning via Groq (\texttt{qwen/qwen3.8-27b}) over schema metadata and limited representative value samples, and deterministic statistical cleaning in Python. Crucially, the LLM never modifies numerical cell values directly; instead, it produces provisional column mappings and candidate join keys for explicit user review. Only user-approved decisions are executed by the backend and recorded in a transformation audit log to preserve workflow traceability.
+In the real world, spreadsheets from different sources like clinics, hospitals, IOT devices, sensors, and offices are messy at first. They either have empty cells or contain errors or some noisy information. Files also have header information at the top, which makes the data cleaning process tougher. As data scientists, most people don't have the full information about the dataset, like what is present inside the spreadsheet, and they spend lots of time analysing the sheets collected from different sources to find a key to concatenate or join them. Writing a script for each file takes too much time. On the other hand, an automatic tool or LLM looks at the entire dataset, or they take it in batches; they quietly corrupt the dataset or try to manipulate it by introducing self-known parameters in the dataset without the users' permission and sometimes even hallucinate.
+
+To solve this, we built PrePro-HITL: An Intelligent Human-in-the-Loop Dataset Preparation \& Multi-Source Semantic Harmonization Framework. It is a web-based tool with a FastAPI backend where the user is the supervisor. Our main idea is very simple.
+
+When a user uploads the files on this website, it will separate them into semantic schema inference and deterministic numerical pre-processing.
+
+PrePro-HITL is integrated with Supabase's asynchronous raw-file backup feature, parsing and quality profiling for storage, and Large Language Model (LLM) reasoning using Groq (\texttt{qwen/qwen3.8-27b}). The LLM does not directly modify the value of the cells, but instead generates a mapping for a column as a candidate key for explicit user review for further join or concatenation. The backend only performs the user-approved decisions, and changes are saved in a change audit log to maintain workflow traceability.
 \end{abstract}
 
 \begin{IEEEkeywords}
@@ -50,85 +60,85 @@ Human-in-the-Loop, Data Preprocessing, Schema Matching, Large Language Models, S
 \end{IEEEkeywords}
 
 \section{Introduction}
-Machine learning and analytical workflows depend on clean, schema-aligned tabular data. In practice, raw datasets collected from independent clinics, monitoring stations, or departmental spreadsheets rarely conform to a unified relational schema. Real-world spreadsheets commonly exhibit irregular layouts—such as multi-line title banners above the data table, measurement units placed in a second header row, multi-sheet daily workbooks, and non-standard sentinel strings (e.g., \textit{Invalid}, \textit{Pw.Off}, \textit{Callb.}, \textit{-999}) representing missing observations \cite{b1}. Furthermore, when integrating multiple files, semantically equivalent attributes often appear under syntactic variants (e.g., \textit{Patient Name} versus \textit{Name}, or \textit{Visit Date} versus \textit{Joining Date}), causing automated concatenation or relational joins to fail or produce misaligned tables.
+Machine learning and analytical processes require data preprocessing and usable, schema-aligned tabular data with a proper column header. In the real world or in practice, these collected raw data come in many forms and from different sources, from independent clinical sites, from monitoring stations, or from departmental spreadsheets, and most do not share a common relational schema; they have different column headers but the same meaning. In real-life spreadsheets, there are often cells that are irregular---such as multi-line title banners above the data table, a second row of measurement units, dates and multi-sheet daily workbooks, and non-standard sentinel strings (e.g., \texttt{Invalid}, \texttt{Pw.Off}, \texttt{Callb.}, \texttt{-999}) for missing observations \cite{b1}. Moreover, if you are dealing with multiple file integration, then there could be syntactic differences in the same attributes (e.g., \textit{Patient Name} vs. \textit{Name} or \textit{Visit Date} vs. \textit{Joining Date}) among different sheets from which we are collecting the data, which could cause automation errors where concatenation and/or relational joins result in tables that do not match up and result in inconsistency.
 
-Practitioners typically rely on one of two approaches, each with notable limitations. Writing custom preprocessing scripts offers fine-grained control but breaks whenever column headers or sheet layouts change. Conversely, fully automated cleaning pipelines resolve ambiguous structural and semantic interpretation without domain-expert oversight, risking silent distortion of meaningful observations.
+There are basically two methods used by practitioners, each having some significant restrictions. The most-used custom preprocessing scripts allow fine-grained control, but fail when column headers and sheet layouts are changed, as the user doesn't know the inline pattern that each sheet follows. On the other hand, fully automated cleaning pipelines can be used to solve the problem of unclear structural and semantic interpretation, even without the domain expert's supervision, which may lead to the silent distortion of the observations conveying meaning.
 
-To address these challenges, we design and implement \textbf{PrePro-HITL}, a Human-in-the-Loop (HITL) dataset preparation and multi-source semantic harmonization framework. The key contributions of this work are:
+To meet these challenges, we built \textbf{PrePro-HITL}, a Human-in-the-Loop (HITL) dataset preparation and multi-source semantic harmonization framework. This work has the following contributions:
 \begin{enumerate}
-    \item \textbf{Separation of Semantic Reasoning and Numerical Transformation:} The LLM inspects only table structure, column headers, and limited representative samples to propose schema mappings. All numerical cleaning operations are executed deterministically in Python.
-    \item \textbf{Multi-Source Semantic Harmonization:} Inspired by schema matching research \cite{b2,b3}, the framework groups cross-file column synonyms, reports model-estimated confidence scores, suggests standardized \texttt{snake\_case} names, and generates candidate join keys, with rule-based and Jaccard-overlap fallback when LLM credentials are absent.
-    \item \textbf{Human-in-the-Loop Governance and Traceability:} Users review provisional AI suggestions in an interactive browser dashboard, approve or edit column renames, resolve conflicts, select missing-value and outlier treatment policies, and export a step-by-step transformation audit log.
-    \item \textbf{Asynchronous Raw File Provenance:} Uploaded files are backed up asynchronously to Supabase Storage before in-memory processing, preserving original dataset provenance when cloud credentials are configured.
+    \item \textbf{Separation of Semantic Reasoning and Numerical Transformation:} The LLM only sees the structure of the table, column headers, and a subset of representative examples to make schema mappings. All numerical clean-up is done deterministically in Python.
+    \item \textbf{Multi-Source Semantic Harmonization:} Inspired by schema matching research \cite{b2,b3}, the process clusters column synonyms across different files, provides confidence scores for each cluster via model-based predictions, provides a list of suggested column names (e.g., \texttt{snake\_case} in LLM format), and generates candidate join keys; if an LLM is not available at the moment, then it falls back to rule-based and Jaccard-overlap methods.
+    \item \textbf{Governance and Traceability with Human-in-the-Loop:} Users can view suggestions made by the AI and the predesigned processing model on an interactive dashboard, add or edit column aliases, resolve column conflicts, select column missing-value and outlier treatment policies, and export a step-by-step transformation audit log.
+    \item \textbf{Provenance of Uploaded File:} The original dataset origin is retained by asynchronously backing up uploaded files to Supabase Storage before in-memory processing.
 \end{enumerate}
 
 \section{Related Work}
-Our framework builds upon two foundational research directions in tabular data preparation.
+Our framework for tabular data preparation builds on two main ideas in data preparation research underpinning principles.
 
-In \textit{spreadsheet structure extraction}, Chen and Cafarella \cite{b1} demonstrated that real-world spreadsheets frequently embed hierarchical headers, metadata banners, and formatting artifacts above the relational table, motivating automated structural inspection prior to ingestion. PrePro-HITL operationalizes this concept through rule-based header/unit scanning for station workbooks and an optional LLM-assisted layout inspection utility.
+For spreadsheet structure extraction, Chen and Cafarella \cite{b1} developed spreadsheet models to show that in real-world applications, there are many formatting artifacts, metadata banners, and headers that are placed above the relational table, warranting an automatic structural inspection before further processing. PrePro-HITL can be used for this purpose via header/unit scanning with rules that can be found in station workbooks and various sources of datasets, additionally using an LLM-powered helper to inspect unfamiliar layouts.
 
-In \textit{dataset and schema matching}, Koutras et al. \cite{b2} introduced Valentine to systematically evaluate syntactic, instance-based, and semantic matching techniques across tabular datasets. In the related area of \textit{deep entity matching}, Li et al. \cite{b3} proposed Ditto, demonstrating how pre-trained language models can match descriptions across heterogeneous records. While Ditto targets record-level entity matching rather than full multi-file schema harmonization, PrePro-HITL adapts the broader concept of language-model-assisted semantic comparison by prompting an LLM with column headers and compact value samples in a zero-shot setting.
+Koutras et al. \cite{b2} presented the case of Valentine, where they systematically compared three methods for matching, namely syntactic, instance-based, and semantic matching algorithms, for a tabular dataset. In the closely related work on deep entity matching, Li et al. \cite{b3} introduced a model called Ditto, which showed how pre-trained language models can be applied for matching records of different types. Unlike Ditto, which is a record-level entity matching tool, our PrePro-HITL adapts language-model-assisted semantic comparison to full multiple file schema harmonization by prompting an LLM with column headers and a small value example in a zero-shot setting.
 
-Although existing research addresses spreadsheet structure extraction and schema matching as separate problems, practitioners still require a unified preparation workflow. PrePro-HITL brings structural parsing, semantic schema alignment, and deterministic statistical cleaning together in one pipeline, where semantic recommendations are separated from numerical transformations and subjected to explicit human validation.
+While there is existing work in developing a process for structuring spreadsheets and matching schemas, there is still a need to have a common preparation process to fill the gap between both tasks. PrePro-HITL allows for structuring, semantic schema matching, relational dependency unification, and deterministic statistical cleaning in a single pipeline, while semantic recommendation is separated at earlier steps from numerical cleaning and explicitly needs confirmation from humans.
 
 \section{System Architecture}
-PrePro-HITL is implemented as a decoupled client-server web application using a FastAPI backend, an in-memory session manager, and a browser-based dashboard. Fig.~\ref{fig:uml_seq} presents the UML sequence diagram of the system, illustrating component interactions, data flow, optional cloud backup, LLM communication, human approval, deterministic execution, and audit export.
+PrePro-HITL is a web-based client-server application built with a FastAPI backend and in-memory session storage with a dashboard. The UML sequence diagram of the system is illustrated in Fig.~\ref{fig:uml_seq}, showing component interaction with data flow; optionally, we call the LLM, use cloud backups for provenance, require human approval for review, run systematic and determined execution of the steps, and at the end export the audit log.
 
 \begin{figure*}[t]
 \centering
 \includegraphics[width=\textwidth]{prepro_hitl_uml_architecture.png}
-\caption{UML sequence diagram of PrePro-HITL illustrating interactions among the user, web dashboard, FastAPI server, Supabase storage, Groq LLM service, and deterministic cleaning engine, including data flow, human-in-the-loop review, and transformation audit logging.}
+\caption{UML sequence diagram for PrePro-HITL showing user upload, Supabase backup, FastAPI parsing, optional Groq LLM matching, human review, and deterministic cleaning with audit export.}
 \label{fig:uml_seq}
 \end{figure*}
 
-\subsection{Multi-Format Ingestion and Cloud Provenance}
-Users upload one or more heterogeneous files (CSV, TSV, JSON, or Excel formats) through the web interface. Each upload initializes an isolated session identified by a UUID4 session token. Upon receipt, the backend streams a copy of the raw file bytes asynchronously to a configured Supabase Storage bucket under a collision-free path indexed by session ID, timestamp, and filename. Because cloud backup is non-blocking and optional, if Supabase credentials are missing or a backup request fails, the server logs the status and continues processing in memory without interrupting the user workflow.
+\subsection{Multi-Format Upload and Raw File Backup}
+A user uploads one or more files (CSV, TSV, JSON, \texttt{.xls}, or \texttt{.xlsx}). Each upload starts a new session with a unique UUID4 session token created by the backend server. On receipt, a copy of these raw bytes is pushed asynchronously to a Supabase storage bucket containing a non-conflicting path based on the session ID, timestamp, and file name. If the cloud server fails, the server simply logs it, and the process continues in memory without blocking the user.
 
-During ingestion, the parser resolves common structural irregularities: it strips leading metadata banners, merges separate unit rows into column headers, and masks configured sentinel strings (e.g., \textit{Invalid}, \textit{Pw.Off}, \textit{Callb.}, \textit{Z.Ref}) to standard null values. For domain-specific multi-sheet Excel workbooks containing both daily measurement tabs and monthly summary tabs, the parser prioritizes daily tabs to prevent duplicate timestamp aggregation; this rule is scoped to multi-tab station reports and falls back to all sheets for standard workbooks. For unfamiliar layouts, the LLM service can optionally inspect the top 14 raw rows to identify header indices and custom sentinel tokens.
+Now the parser resolves common structural issues: it strips the starting metadata header, skips banner rows, combines parameter names with their unit rows, and converts the sensor status strings (\texttt{Invalid}, \texttt{Pw.Off}, \texttt{Callb.}, \texttt{Z.Ref}) to standard null values. For multiple-sheet station workbooks that contain both daily sheets and a monthly summary sheet, it reads only the daily sheets so timestamps are not counted twice; for normal workbooks, it reads all sheets. An optional LLM helper can also inspect the top 14 rows of unfamiliar files to locate headers and custom null tokens.
 
-\subsection{Statistical Profiling and Candidate Join-Key Generation}
-After parsing, the profiling module evaluates each column to infer its feature type—\textit{numeric}, \textit{boolean}, \textit{datetime}, \textit{identifier}, \textit{categorical}, or \textit{text}—using dtype inspection, datetime parsing over non-null samples, and uniqueness-ratio heuristics (e.g., high-cardinality unique strings are flagged as identifiers). It also computes per-column missingness percentages and exact duplicate row counts.
+\subsection{Profiling \& Finding Candidate Join Keys}
+After we load the file, the profiler checks each column and assigns a type (numerical, boolean, datetime, identifier, categorical, or text) using value checks, date parsing, and unique value counts; here it also reports the missing-value percentage with duplicate row counts.
 
-When multiple files are present, pairwise column comparison computes the Jaccard similarity over non-null string value sets $V_A$ and $V_B$:
+For multiple files, pairwise column-wise similarity is calculated on the sets of non-null string values $V_A$ and $V_B$:
 \begin{equation}
 J(V_A, V_B) = \frac{|V_A \cap V_B|}{|V_A \cup V_B|}
 \label{eq:jaccard}
 \end{equation}
-The system distinguishes between semantic column matching and relational join-key identification. Jaccard similarity is used as a value-overlap signal alongside naming patterns (e.g., date or identifier tokens) to generate candidate related columns rather than as a standalone criterion for establishing valid join keys. For instance, two tables sharing identical age distributions would yield $J = 1.0$ without \textit{age} being a valid relational key. Final join-key selection therefore remains subject to user validation.
+The system differentiates between semantic column matching and relation key identification. Jaccard similarity is used here as a value-overlapping signal confidence, in addition to naming patterns such as date or identifier tokens, to create candidate related columns. However, shared values alone do not make a good join key; for example, two tables with the same age values give $J = 1.0$, even though \textit{age} is not a unique record key. Therefore, the final selection of the join key is left to the user to validate.
 
 \subsection{LLM Semantic Schema Harmonization}
-Syntactic string comparison fails when equivalent attributes carry different names across sources. When invoked, the semantic harmonization service constructs a compact JSON summary containing up to 30 column names per file and at most 3 non-null sample values per column, and queries Groq Cloud inference using \texttt{qwen/qwen3.8-27b} in strict JSON mode. Restricting the prompt to schema metadata and a limited number of representative values reduces the amount of data transmitted to the external inference service and lowers token overhead, though it does not eliminate data exposure if sample cells contain sensitive values.
+Exact text matching fails when two files use different words for the same column. To catch those, the server builds a small JSON summary with up to 30 column names per file and 3 sample values per column. It sends that summary to Groq (\texttt{qwen/qwen3.8-27b}) in JSON mode. Sending only headers and 3 samples keeps token cost low. Still, it does not hide sensitive data if those sample cells contain private values.
 
-The model returns a detected domain label, grouped synonym mappings with standardized \texttt{snake\_case} names, model-reported confidence estimates in $[0, 1]$, brief textual rationales, and suggested join keys. These confidence values are uncalibrated model estimates intended solely to assist human prioritization. If no Groq API key is configured, the system falls back to rule-based name normalization and Jaccard overlap heuristics.
+The LLM returns a domain name, grouped synonym mappings in \texttt{snake\_case}, rough confidence scores in $[0, 1]$, short reasons, and suggested join keys. These scores are not calibrated probabilities. They only help the user scan the list faster. If no Groq key is set, the app falls back to rule-based name cleaning and Jaccard checks.
 
 \subsection{Human-in-the-Loop Governance and Merging}
-The Human-in-the-Loop layer acts as a decision boundary between automated semantic inference and actual schema modification. Recommendations generated by the semantic intelligence component are initially treated as provisional mappings rather than executable transformations. Users inspect proposed relationships, review confidence estimates, select individual mappings via per-match approval checkboxes, or retain conflicting columns separately. Only explicitly approved decisions are forwarded to the backend for execution, preventing unverified semantic recommendations from altering dataset structure.
+The review step sits between AI ideas and real edits. Every AI match starts as a draft, not an applied change. Each card shows a checkbox so the user can accept or skip individual mappings. Users can also keep conflicting columns apart. Only checked choices go to the backend.
 
-Once schemas are aligned, users may combine tables via relational join or row-wise concatenation. Before merging, the backend inspects matching column names for measurement unit mismatches (e.g., \texttt{mg/m3} vs. \texttt{ug/m3}, \texttt{kg} vs. \texttt{g}, or \texttt{USD} vs. \texttt{INR}). Instead of stripping units silently, the merge pauses and presents only performable resolution actions—deterministic unit conversion when a mathematical conversion factor exists, or retaining separate unit-tagged columns when units are incompatible. During row-wise concatenation, a \texttt{source\_file} provenance column is attached to preserve record lineage; during timestamp-based joins, the backend parses join keys to \texttt{datetime}, filters out \texttt{NaT} keys to prevent Cartesian expansion, coalesces compatible attributes, and removes rows where all measurement columns are null.
+Once column names match, users can join or stack tables. Before merging, the backend checks columns with the same base name for unit mismatches, such as \texttt{mg/m3} vs. \texttt{ug/m3}, \texttt{kg} vs. \texttt{g}, or \texttt{USD} vs. \texttt{INR}. It never strips units silently. Instead, it pauses the merge and shows only valid actions. If a math conversion exists, the user can convert one unit to match the other. If units cannot convert (like currencies), the app only allows keeping both columns separate. When stacking rows, the server adds a \texttt{source\_file} column to track where each row came from. When joining on time, it parses timestamps, drops empty dates, combines matching columns, and removes rows where every sensor reading is null.
 
 \subsection{Deterministic Cleaning, Safeguards, and Audit Export}
-All numerical and categorical transformations are executed deterministically in Python based on user-selected policies:
+Python runs all math cleaning using the rules picked by the user:
 \begin{itemize}
-    \item \textbf{Duplicates and Missing Values:} Users may remove exact duplicate rows and select per-column imputation (\textit{median}, \textit{mean}, \textit{most\_frequent}, a custom \textit{constant}, or row deletion).
-    \item \textbf{Outlier Treatment Policy:} For numeric columns, the engine computes Tukey fences from the first quartile $Q_1$, third quartile $Q_3$, and $\text{IQR} = Q_3 - Q_1$:
+    \item \textbf{Duplicates and Missing Values:} Users can drop exact duplicate rows and fill gaps with \textit{median}, \textit{mean}, \textit{most\_frequent}, a fixed \textit{constant}, or row removal.
+    \item \textbf{Outlier Treatment Policy:} For numeric columns, the engine finds Tukey fences from $Q_1$, $Q_3$, and $\text{IQR} = Q_3 - Q_1$:
     \begin{equation}
     [L, U] = [Q_1 - 1.5 \cdot \text{IQR},\; Q_3 + 1.5 \cdot \text{IQR}]
     \label{eq:iqr}
     \end{equation}
-    Users choose the outlier treatment policy per column: \textit{winsorize} (clipping to $[L, U]$), \textit{remove}, or \textit{keep} (retaining extreme values with a logged warning). Because statistically extreme observations in healthcare or environmental data may represent genuine events rather than sensor errors, human policy selection is essential.
-    \item \textbf{Encoding and Scaling:} Categorical columns support one-hot encoding (appropriate for nominal categories without inherent order) or label encoding (suitable for ordinal or high-cardinality categories where artificial numeric ordering is acceptable). Numeric columns support standard or min-max scaling.
+    Users pick \textit{winsorize} (clip to $[L, U]$), \textit{remove}, or \textit{keep} (save a warning in the log). User choice matters here because big spikes in health or air data can be real events, not sensor bugs.
+    \item \textbf{Encoding and Scaling:} Categorical columns use one-hot or label encoding. Numeric columns use standard or min-max scaling.
 \end{itemize}
-An important methodological limitation is that PrePro-HITL currently computes imputation and scaling statistics across the full uploaded dataset rather than restricting parameter fitting to a training split; train/test-aware fit-transform pipelines to prevent data leakage remain future work. Every executed operation appends both a human-readable entry to \texttt{transformation\_log.txt} and a structured JSON provenance event (recording timestamp, action, source file, original and canonical column names, unit, affected cell count, configuration, and human approval status) downloadable as \texttt{audit\_provenance.json}.
+One limit of our current tool is that it fits imputers and scalers on the whole table, not on a train split only. Adding train/test-safe fitting is left for future work. Every run writes plain lines to \texttt{transformation\_log.txt} and saves structured JSON events in \texttt{audit\_provenance.json}. Each JSON event stores the time, action, file name, old and new column names, unit, modified cell count, settings, and user approval flag.
 
 \section{Implementation and Evaluation}
-PrePro-HITL is implemented in Python using FastAPI, \texttt{pandas}, \texttt{NumPy}, \texttt{scikit-learn}, \texttt{httpx}, and the Groq SDK, paired with a lightweight HTML/CSS/JavaScript frontend.
+We built PrePro-HITL in Python with FastAPI, \texttt{pandas}, \texttt{NumPy}, \texttt{scikit-learn}, \texttt{httpx}, and the Groq SDK. The frontend uses plain HTML, CSS, and JavaScript.
 
-To evaluate the deployed framework on real-world multi-sheet environmental monitoring data, we injected four Daily Continuous Ambient Air Quality Monitoring (CAAQM) workbooks from April 2025 into the live PrePro-HITL service (\url{https://dag-mile-2.onrender.com/}): two legacy \texttt{.xls} workbooks from AIIMS Raipur (Hourly and 15-minute Quarterly) and two \texttt{.xlsx} workbooks from Bhatagaon, Raipur (Hourly and Quarterly).
+To test the app on real data, we uploaded four April 2025 air-quality workbooks to our live Render server (\url{https://dag-mile-2.onrender.com/}). Two were legacy \texttt{.xls} files from AIIMS Raipur (Hourly and Quarterly). Two were \texttt{.xlsx} files from Bhatagaon, Raipur (Hourly and Quarterly).
 
-During multi-file ingestion, both Bhatagaon \texttt{.xlsx} workbooks were parsed and archived cleanly, whereas the two legacy \texttt{.xls} files returned an explicit server-side dependency error because \texttt{python-calamine} was absent in the deployed container environment at the time of that test (subsequently resolved by adding \texttt{xlrd} and \texttt{python-calamine} to \texttt{requirements.txt}). This observation highlights a practical deployment dependency for legacy binary \texttt{.xls} formats while confirming non-blocking error reporting per file. Table~\ref{tab:datasets} summarizes the ingested Bhatagaon datasets, and Table~\ref{tab:results} reports the exact end-to-end timings and measured outcomes observed on the live server.
+On the first Render run, both Bhatagaon \texttt{.xlsx} files parsed cleanly. Both AIIMS \texttt{.xls} files failed with a clear dependency message because \texttt{python-calamine} and \texttt{xlrd} were not in the container yet. After we added \texttt{xlrd}, \texttt{python-calamine}, and unit-conflict checks, a new test loaded all 4/4 files with zero errors in 4.310\,s. It also profiled 34 column pairs in 0.217\,s. Table~\ref{tab:datasets} lists all four datasets, and Table~\ref{tab:results} shows the live Render timings for the Bhatagaon pair.
 
 \begin{table}[htbp]
-\caption{Ingested Environmental Monitoring Datasets}
+\caption{Environmental Monitoring Datasets Ingested (4/4 Verified)}
 \centering
 \setlength{\tabcolsep}{4pt}
 \resizebox{\columnwidth}{!}{%
@@ -137,6 +147,8 @@ During multi-file ingestion, both Bhatagaon \texttt{.xlsx} workbooks were parsed
 \textbf{Dataset} & \textbf{Rows} & \textbf{Cols} & \textbf{Missing} & \textbf{Duplicate} \\
  & & & \textbf{Cells (\%)} & \textbf{Rows} \\
 \midrule
+AIIMS Hourly (\texttt{.xls}) & 991 & 17 & 11.47\% & 144 \\
+AIIMS Quarterly (\texttt{.xls}) & 3,150 & 17 & 4.98\% & 145 \\
 Bhatagaon Hourly (\texttt{.xlsx}) & 990 & 17 & 15.42\% & 139 \\
 Bhatagaon Quarterly (\texttt{.xlsx}) & 3,150 & 17 & 8.46\% & 140 \\
 \bottomrule
@@ -146,7 +158,7 @@ Bhatagaon Quarterly (\texttt{.xlsx}) & 3,150 & 17 & 8.46\% & 140 \\
 \end{table}
 
 \begin{table}[htbp]
-\caption{Observed Live Platform Execution Results}
+\caption{Live Platform Execution Results (Bhatagaon Pair)}
 \centering
 \setlength{\tabcolsep}{4pt}
 \resizebox{\columnwidth}{!}{%
@@ -167,9 +179,9 @@ Cleaned CSV \& audit log export & 127,373 B CSV; 43-line log & 0.365 \\
 \label{tab:results}
 \end{table}
 
-The live evaluation reveals three concrete findings. First, heuristic value-overlap matching flagged 15 column pairs across the two Bhatagaon files, including numeric pollutant measurements such as \texttt{no\_concentration} (521 overlapping values) and \texttt{so2\_concentration} (517 overlapping values) as candidate join keys—confirming that Jaccard overlap alone cannot distinguish valid relational keys from shared numeric ranges. Second, Groq LLM harmonization detected the \textit{Environmental Air Quality Monitoring} domain in 9.641\,s and proposed 6 canonical \texttt{snake\_case} mappings (\texttt{timestamp}, \texttt{no\_concentration}, \texttt{no2\_concentration}, \texttt{nox\_concentration}, \texttt{so2\_concentration}, and \texttt{o3\_concentration}), enabling a clean outer join on \texttt{timestamp} that consolidated 4,140 raw rows into 1,140 unique timestamped records. Third, deterministic preprocessing reduced missingness in the merged table from 11.51\% to 0.00\% via median imputation across 7 incomplete columns and clipped 1,197 extreme observations across 13 numeric columns using Tukey $1.5 \times \text{IQR}$ winsorization without dropping any records, recording all 43 audit lines in \texttt{transformation\_log.txt}.
+Four clear findings came out of these tests. First, Jaccard overlap flagged 15 pairs across the Bhatagaon files, including pollutant columns like \texttt{no\_concentration} (521 shared values) and \texttt{so2\_concentration} (517 shared values). That confirms value overlap alone cannot tell real keys apart from similar numeric ranges. Second, Groq LLM spotted the air-quality domain in 9.641\,s and proposed 6 clean names (\texttt{timestamp}, \texttt{no\_concentration}, \texttt{no2\_concentration}, \texttt{nox\_concentration}, \texttt{so2\_concentration}, and \texttt{o3\_concentration}). An outer join on \texttt{timestamp} then combined 4,140 raw rows into 1,140 unique hourly/quarterly records. Third, median imputation filled 2,231 gaps across 7 columns (from 11.51\% down to 0.00\%), and Tukey $1.5 \times \text{IQR}$ clipping adjusted 1,197 extreme values across 13 columns without dropping a row. Fourth, when we tried to merge the AIIMS Hourly and Quarterly files in our post-fix test, the server returned HTTP~409 and caught two real $1000\times$ unit mismatches: \texttt{PM10\_AIIM (mg/m3)} vs. \texttt{PM10\_AIIM (ug/m3)} and \texttt{CO\_AIIM (ug/m3)} vs. \texttt{CO\_AIIM (mg/m3)}. It stopped the merge until the user chose a conversion or kept them separate.
 
-Table~\ref{tab:comparison} contrasts PrePro-HITL with manual scripting and representative automated rule-based cleaning workflows.
+Table~\ref{tab:comparison} compares PrePro-HITL with manual scripts and rule-based cleaners.
 
 \begin{table}[htbp]
 \caption{Architectural Comparison with Representative Paradigms}
@@ -194,7 +206,7 @@ Raw cloud provenance & Manual & No & Optional \\
 \end{table}
 
 \section{Conclusion and Future Work}
-By restricting LLM operations to structural and semantic interpretation while keeping numerical transformations deterministic and subject to human approval, PrePro-HITL provides a transparent approach to multi-source dataset preparation. The framework is designed to reduce repetitive manual schema inspection while preserving user control over data transformations. Future work will focus on introducing train/test-aware preprocessing splits to prevent data leakage during imputation and scaling, replacing in-memory session state with persistent multi-user database storage, and conducting user studies to measure preparation effort across additional domains.
+PrePro-HITL lets an LLM help with messy column names while keeping all number edits deterministic and under user control. By checking units before merges and logging every approved step, it makes multi-file data prep faster and easier to trust. In future work, we plan to add train/test-aware fitting to prevent data leakage, move sessions from memory to a persistent database, and run user studies across more domains.
 
 \begin{thebibliography}{00}
 \bibitem{b1} Z. Chen and M. Cafarella, ``Automatic web spreadsheet data extraction,'' in \textit{Proc. 3rd Int. Workshop on Semantic Search Over the Web (SSW)}, ACM, 2013, pp. 1--8.

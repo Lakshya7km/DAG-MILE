@@ -259,6 +259,8 @@ function renderAiMatches(data) {
         body: JSON.stringify({ renames: selectedRenames })
       });
       alert(`Standardized ${selectedRenames.length} approved columns to canonical names!`);
+      const sessInfo = await api(`/api/session/${state.sessionId}`);
+      state.uploadedFiles = sessInfo.files;
       await runAnalysis();
       populateMergeSelectors();
       renderConflicts();
@@ -349,6 +351,9 @@ function addActionButton(container, key, decision, label, r) {
 }
 
 async function refreshFileColumnsAfterRename() {
+  const sessInfo = await api(`/api/session/${state.sessionId}`);
+  state.uploadedFiles = sessInfo.files;
+  populateMergeSelectors();
   await runAnalysis();
 }
 

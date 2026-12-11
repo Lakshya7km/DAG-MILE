@@ -2,11 +2,12 @@ import io
 import json
 import logging
 import re
+import time
 from pathlib import Path
 from typing import List, Optional
 import numpy as np
 import pandas as pd
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel
@@ -20,9 +21,58 @@ import units
 from preprocessing import apply_preprocessing, suggest_actions
 from schema import detect_relationships, profile_dataframe
 
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)-5s | %(name)s | %(message)s",
+    datefmt="%H:%M:%S",
+)
 logger = logging.getLogger("dag_mile")
 
 app = FastAPI(title="DAG-MILE API", version="0.2.0")
+
+
+@app.middleware("http")
+async def log_requests_and_responses(request: Request, call_next):
+    start = time.perf_counter()
+    method = request.method
+    path = request.url.path
+    query = f"?{request.url.query}" if request.url.query else ""
+
+    # Log request body for JSON calls (skip multipart file bytes & static assets)
+    req_preview = ""
+    ct_req = request.headers.get("content-type", "")
+    if "application/json" in ct_req:
+        raw_req = await request.body()
+        req_text = raw_req.decode("utf-8", errors="replace").strip()
+        if req_text:
+            req_preview = f" | body={req_text[:500]}{'...' if len(req_text) > 500 else ''}"
+    elif "multipart/form-data" in ct_req:
+        req_preview = " | multipart/form-data (file upload)"
+
+    if not path.endswith((".css", ".js", ".ico")):
+        logger.info("--> %s %s%s%s", method, path, query, req_preview)
+
+    response = await call_next(request)
+    elapsed_ms = (time.perf_counter() - start) * 1000.0
+
+    ct_res = response.headers.get("content-type", "")
+    if "application/json" in ct_res and not isinstance(response, StreamingResponse):
+        res_body = b""
+        async for chunk in response.body_iterator:
+            res_body += chunk
+        res_text = res_body.decode("utf-8", errors="replace").strip()
+        preview = f"{res_text[:600]}{'...' if len(res_text) > 600 else ''}"
+        logger.info("<-- %s %s | %d (%.1f ms) | res=%s", method, path, response.status_code, elapsed_ms, preview)
+        return Response(
+            content=res_body,
+            status_code=response.status_code,
+            headers=dict(response.headers),
+            media_type=response.media_type,
+        )
+
+    if not path.endswith((".css", ".js", ".ico")):
+        logger.info("<-- %s %s | %d (%.1f ms) | type=%s", method, path, response.status_code, elapsed_ms, ct_res or "stream")
+    return response
 
 app.add_middleware(
     CORSMiddleware,
@@ -61,133 +111,92 @@ def javascript():
 
 
 def standardize_col_name(col: str, keep_units: bool = False) -> str:
-    """Standardizes parameter column headers by fixing typos, extra underscores, and spacing."""
-    col_str = str(col).replace("\xa0", " ").strip()
-    
-    # Clean multiple underscores (e.g. NO2__BHATAGAON -> NO2_BHATAGAON)
+    """Domain-agnostic header cleaner: normalizes whitespace, underscores, and unit parentheses."""
+    col_str = re.sub(r"\s+", " ", str(col).replace("\xa0", " ")).strip()
     col_str = re.sub(r"_+", "_", col_str)
-    
-    # Standardize spaces in common parameter names
-    col_str = re.sub(r"\bHUM\s+BHATAGAON\b", "HUM_BHATAGAON", col_str, flags=re.IGNORECASE)
-    col_str = re.sub(r"\bNO\s+BHATAGAON\b", "NO_BHATAGAON", col_str, flags=re.IGNORECASE)
-    col_str = re.sub(r"\bPM2\s*5\b", "PM2_5", col_str, flags=re.IGNORECASE)
-    
-    # If keep_units is False (for merging/concatenating), strip unit parenthetical e.g. (ug/m3), (mg/m3)
+
     if not keep_units and "(" in col_str and ")" in col_str:
         col_str = re.sub(r"\s*\([^)]*\)", "", col_str).strip()
     else:
         col_str = re.sub(r"\s*\(\s*", " (", col_str)
         col_str = re.sub(r"\s*\)\s*", ")", col_str)
-    
+
     return col_str
 
 
-def clean_dcr_excel(raw_bytes: bytes) -> pd.DataFrame:
+def parse_excel_workbook(raw_bytes: bytes) -> pd.DataFrame:
     """
-    Intelligently parses DCR environmental station Excel reports by:
-    1. Finding the true header row ('Date & Time' or parameter names)
-    2. Combining parameter names + units (e.g. 'NO_BHATAGAON (ug/m3)')
-    3. Standardizing parameter column names to match across datasets
-    4. Converting sensor flags ('Invalid', 'Pw.Off', 'Callb.') to NaN
-    5. Merging all daily sheet tabs (01..31) if multiple exist
+    Domain-agnostic multi-sheet Excel parser powered by llm_service._detect_layout():
+    1. Automatically locates headers, multi-row headers, and unit rows for any domain
+    2. Stops before summary/footer blocks (Min/Max/Avg/Total/Done by/Comments)
+    3. Converts non-numeric sentinel tokens to NaN ONLY in numeric columns (preserves text/IDs)
+    4. Prefers granular sheets over aggregate summary tabs when both exist
     """
     xl = pd.ExcelFile(io.BytesIO(raw_bytes))
     all_dfs = []
-    
-    STATUS_FLAGS = [
-        "Invalid", "Pw.Off", "Callb.", "Z.Ref", "Link F", "Data F", 
-        "Wm. Up", "Power Off", "Calibration", "Maintenance", "Link Fail", "Data Fail"
-    ]
 
-    # Prefer daily numbered sheets (01..31) — skip MONTHLY to avoid duplicate timestamps.
-    # MONTHLY sheet contains daily averages that share the same 01:00 timestamps as hourly data.
-    daily_sheets = [s for s in xl.sheet_names if s.strip().isdigit()]
-    monthly_sheets = [s for s in xl.sheet_names if "MONTHLY" in s.upper()]
+    numbered_sheets = [s for s in xl.sheet_names if s.strip().isdigit()]
+    summary_sheets = [s for s in xl.sheet_names if any(k in s.upper() for k in ("MONTHLY", "SUMMARY"))]
 
-    if daily_sheets:
-        sheets_to_read = daily_sheets          # Only hourly daily sheets
-    elif monthly_sheets:
-        sheets_to_read = monthly_sheets        # Fallback: only monthly summary
+    if numbered_sheets:
+        sheets_to_read = numbered_sheets
+    elif summary_sheets and len(xl.sheet_names) > len(summary_sheets):
+        sheets_to_read = [s for s in xl.sheet_names if s not in summary_sheets]
     else:
-        sheets_to_read = xl.sheet_names        # Fallback: all sheets
+        sheets_to_read = xl.sheet_names
 
     for sheet in sheets_to_read:
         raw_df = xl.parse(sheet, header=None)
-        
-        header_idx = None
-        for i, row in raw_df.iterrows():
-            row_vals = [str(c).replace("\xa0", " ").strip().lower() for c in row if pd.notna(c)]
-            if "date & time" in row_vals or any(c.startswith(("no_", "pm", "so2_", "co_", "o3_", "nh3_")) for c in row_vals):
-                header_idx = i
-                break
-                
-        # General header detection: look for header keywords or a row with multiple non-empty distinct string labels
-        if header_idx is None:
-            for i, row in raw_df.iterrows():
-                row_vals = [str(c).replace("\xa0", " ").strip().lower() for c in row if pd.notna(c) and str(c).strip()]
-                # Skip title banner rows that contain metadata/report keywords
-                if any(bad in c for c in row_vals for bad in ["confidential", "report", "export date", "operator:", "note:"]):
-                    continue
-                # True table headers typically have >= 3 non-empty columns with typical attribute indicators
-                if len(row_vals) >= 3 and any(k in c for c in row_vals for k in ["date", "time", "id", "code", "patient", "temp", "bp", "rate", "name", "val"]):
-                    header_idx = i
-                    break
+        if raw_df.empty:
+            continue
 
-        if header_idx is None:
-            header_idx = 0
-            
-        param_row = raw_df.iloc[header_idx].fillna("").astype(str).str.replace("\xa0", " ").str.strip()
-        
-        unit_row = []
-        if header_idx + 1 < len(raw_df):
-            next_row = raw_df.iloc[header_idx + 1].fillna("").astype(str).str.replace("\xa0", " ").str.strip()
-            if any(u in cell.lower() for cell in next_row for u in ["ug/m3", "ppb", "mg/m3", "m/sec", "deg", "%", "degree"]):
-                unit_row = next_row
-        
-        offset = 2 if len(unit_row) > 0 else 1
-        
-        clean_headers = []
-        for idx, p in enumerate(param_row):
-            u = unit_row[idx] if idx < len(unit_row) else ""
-            if p and u and u.lower() not in ["date & time", "date", "time", "nan"]:
-                raw_header = f"{p} ({u})"
-            elif p:
-                raw_header = p
+        lay = llm_service._detect_layout(raw_df)
+        if not lay.get("ok"):
+            continue
+
+        headers = []
+        for j, name in enumerate(lay["names"]):
+            unit = lay["units"][j]
+            if unit and f"({unit})" not in name:
+                raw_h = f"{name} ({unit})"
             else:
-                raw_header = None  # Mark truly empty header columns for removal
-                
-            clean_headers.append(standardize_col_name(raw_header, keep_units=True) if raw_header else None)
-                
-        data_df = raw_df.iloc[header_idx + offset:].copy()
-        data_df.columns = clean_headers
-        
-        # Drop columns that had no header (None) — these are trailing empty Excel columns like Column_17
-        data_df = data_df.loc[:, [c for c in data_df.columns if c is not None]]
-        
+                raw_h = name
+            headers.append(standardize_col_name(raw_h, keep_units=True))
+
+        data_df = raw_df.iloc[lay["data_start"]: lay["data_end"] + 1, lay["act"]].copy()
+        data_df.columns = headers
         data_df = data_df.dropna(how="all")
-        
-        # Drop columns that are entirely NaN — sensor may not measure this parameter
-        data_df = data_df.dropna(axis=1, how="all")
-        
+
+        if data_df.empty:
+            continue
+
+        # Convert numeric columns via _to_float (masks any domain sentinel text -> NaN, preserves text/ID columns)
+        for j, col_name in enumerate(headers):
+            dt = lay["dtypes"][j]
+            if dt in ("int", "float"):
+                data_df[col_name] = data_df[col_name].map(llm_service._to_float)
+
+        # Guard against any stray summary/footer labels in the first column
         first_col = data_df.columns[0]
-        # Filter valid data rows: either has date/time or an ID/code token
-        data_df = data_df[data_df[first_col].astype(str).str.contains(r"\d{2}/\d{2}/\d{4}|\d{4}-\d{2}-\d{2}|[A-Za-z0-9_-]{3,}", regex=True, na=False)]
-        
-        all_dfs.append(data_df)
+        first_vals = data_df[first_col].astype(str).str.strip()
+        is_footer_row = first_vals.apply(
+            lambda x: bool(llm_service._AGG_RE.match(x) or llm_service._FOOT_RE.match(x))
+        )
+        data_df = data_df[~is_footer_row]
+        data_df = data_df.dropna(axis=1, how="all")
+
+        if not data_df.empty:
+            all_dfs.append(data_df)
 
     if not all_dfs:
         return pd.DataFrame()
 
-    final_df = pd.concat(all_dfs, ignore_index=True)
-    
-    with pd.option_context("future.no_silent_downcasting", True):
-        final_df = final_df.replace(STATUS_FLAGS, np.nan)
-    
-    for col in final_df.columns:
-        if "date" not in col.lower() and "time" not in col.lower():
-            final_df[col] = pd.to_numeric(final_df[col], errors="coerce")
-            
-    return final_df
+    return pd.concat(all_dfs, ignore_index=True)
+
+
+def clean_dcr_excel(raw_bytes: bytes) -> pd.DataFrame:
+    """Backwards-compatible alias for domain-agnostic parse_excel_workbook."""
+    return parse_excel_workbook(raw_bytes)
 
 
 def _read_any(filename: str, raw: bytes) -> pd.DataFrame:
@@ -438,10 +447,12 @@ def merge(session_id: str, body: MergeBody):
         col_a = _find_col(df_a, body.column_a)
         col_b = _find_col(df_b, body.column_b)
 
-        # Harmonize join key data types if dates/timestamps
+        # Harmonize join key data types if dates/timestamps (supports 24:00 & DD/MM/YYYY via _parse_dt)
         if "date" in col_a.lower() or "time" in col_a.lower() or "date" in col_b.lower() or "time" in col_b.lower():
-            df_a[col_a] = pd.to_datetime(df_a[col_a], errors="coerce")
-            df_b[col_b] = pd.to_datetime(df_b[col_b], errors="coerce")
+            if not pd.api.types.is_datetime64_any_dtype(df_a[col_a]):
+                df_a[col_a] = llm_service._parse_dt(df_a[col_a].tolist())[0].to_numpy()
+            if not pd.api.types.is_datetime64_any_dtype(df_b[col_b]):
+                df_b[col_b] = llm_service._parse_dt(df_b[col_b].tolist())[0].to_numpy()
 
             # Filter out NaT/null dates before merging to prevent Cartesian product of empty dates!
             df_a = df_a[df_a[col_a].notna()].copy()

@@ -98,7 +98,7 @@ def detect_relationships(files: Dict[str, pd.DataFrame]) -> List[Dict[str, Any]]
                         
                         if overlap > 0 and len(vals_a) > 0 and len(vals_b) > 0:
                             jaccard = overlap / len(vals_a.union(vals_b))
-                            if jaccard > 0.3 or "date" in str_a.lower() or "id" in str_a.lower() or "station" in str_a.lower():
+                            if jaccard > 0.3 or any(k in str_a.lower() for k in ("date", "time", "id", "code", "key")):
                                 relationships.append({
                                     "file_a": fa, "column_a": str(col_a),
                                     "file_b": fb, "column_b": str(col_b),
