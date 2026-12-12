@@ -3,6 +3,7 @@ import json
 import logging
 import re
 import time
+import uuid
 from pathlib import Path
 from typing import List, Optional
 import numpy as np
@@ -31,47 +32,120 @@ logger = logging.getLogger("dag_mile")
 app = FastAPI(title="DAG-MILE API", version="0.2.0")
 
 
+def _request_summary(body: bytes, content_type: str) -> str:
+    if "multipart/form-data" in content_type:
+        return "multipart/form-data (payload omitted)"
+    if "application/json" not in content_type or not body:
+        return "none"
+    try:
+        payload = json.loads(body)
+    except (ValueError, UnicodeDecodeError):
+        return f"invalid JSON ({len(body)} bytes)"
+    if not isinstance(payload, dict):
+        return f"JSON {type(payload).__name__}"
+
+    summary = {"keys": sorted(payload)}
+    for key, allowed in (("operation", {"join", "concat"}), ("how", {"inner", "left", "right", "outer"})):
+        value = payload.get(key)
+        if isinstance(value, str) and value in allowed:
+            summary[key] = value
+    if isinstance(payload.get("drop_duplicates"), bool):
+        summary["drop_duplicates"] = payload["drop_duplicates"]
+    for key in ("columns", "renames", "files"):
+        value = payload.get(key)
+        if isinstance(value, (dict, list)):
+            summary[f"{key}_count"] = len(value)
+    return json.dumps(summary, ensure_ascii=False, sort_keys=True)
+
+
+def _response_summary(body: bytes) -> str:
+    try:
+        payload = json.loads(body)
+    except (ValueError, UnicodeDecodeError):
+        return f"JSON parse failed ({len(body)} bytes)"
+    if not isinstance(payload, dict):
+        return f"JSON {type(payload).__name__}"
+
+    summary = {"keys": sorted(payload)}
+    for key in ("status", "rows", "cols", "n_rows", "n_cols", "duplicate_rows", "missing_cells_pct"):
+        value = payload.get(key)
+        if isinstance(value, (str, int, float, bool)):
+            summary[key] = value
+    shape = payload.get("shape")
+    if isinstance(shape, list) and all(isinstance(v, int) for v in shape):
+        summary["shape"] = shape
+    for key in ("files", "errors", "matches", "columns", "log"):
+        value = payload.get(key)
+        if isinstance(value, (dict, list)):
+            summary[f"{key}_count"] = len(value)
+    detail = payload.get("detail")
+    if detail is not None:
+        summary["detail_type"] = type(detail).__name__
+    return json.dumps(summary, ensure_ascii=False, sort_keys=True)
+
+
 @app.middleware("http")
 async def log_requests_and_responses(request: Request, call_next):
     start = time.perf_counter()
-    method = request.method
-    path = request.url.path
-    query = f"?{request.url.query}" if request.url.query else ""
+    request_id = uuid.uuid4().hex[:8]
+    method, path = request.method, request.url.path
+    content_type = request.headers.get("content-type", "none")
+    content_length = request.headers.get("content-length", "unknown")
+    body = await request.body() if "application/json" in content_type else b""
+    query_keys = sorted(request.query_params.keys())
+    request.state.request_id = request_id
+    logger.info(
+        "HTTP IN id=%s method=%s path=%s query_keys=%s content_type=%s content_length=%s request=%s",
+        request_id, method, path, query_keys, content_type, content_length,
+        _request_summary(body, content_type),
+    )
 
-    # Log request body for JSON calls (skip multipart file bytes & static assets)
-    req_preview = ""
-    ct_req = request.headers.get("content-type", "")
-    if "application/json" in ct_req:
-        raw_req = await request.body()
-        req_text = raw_req.decode("utf-8", errors="replace").strip()
-        if req_text:
-            req_preview = f" | body={req_text[:500]}{'...' if len(req_text) > 500 else ''}"
-    elif "multipart/form-data" in ct_req:
-        req_preview = " | multipart/form-data (file upload)"
+    try:
+        response = await call_next(request)
+    except Exception:
+        elapsed_ms = (time.perf_counter() - start) * 1000.0
+        logger.exception(
+            "HTTP OUT id=%s method=%s path=%s status=500 elapsed_ms=%.1f response=unhandled exception",
+            request_id, method, path, elapsed_ms,
+        )
+        raise
 
-    if not path.endswith((".css", ".js", ".ico")):
-        logger.info("--> %s %s%s%s", method, path, query, req_preview)
-
-    response = await call_next(request)
     elapsed_ms = (time.perf_counter() - start) * 1000.0
 
-    ct_res = response.headers.get("content-type", "")
-    if "application/json" in ct_res and not isinstance(response, StreamingResponse):
-        res_body = b""
-        async for chunk in response.body_iterator:
-            res_body += chunk
-        res_text = res_body.decode("utf-8", errors="replace").strip()
-        preview = f"{res_text[:600]}{'...' if len(res_text) > 600 else ''}"
-        logger.info("<-- %s %s | %d (%.1f ms) | res=%s", method, path, response.status_code, elapsed_ms, preview)
+    response_type = response.headers.get("content-type", "none")
+    if "application/json" in response_type:
+        chunks = [chunk async for chunk in response.body_iterator]
+        response_body = b"".join(chunks)
+        logger.info(
+            "HTTP OUT id=%s method=%s path=%s status=%d elapsed_ms=%.1f content_type=%s response=%s",
+            request_id, method, path, response.status_code, elapsed_ms, response_type,
+            _response_summary(response_body),
+        )
         return Response(
-            content=res_body,
+            content=response_body,
             status_code=response.status_code,
             headers=dict(response.headers),
             media_type=response.media_type,
+            background=response.background,
         )
 
-    if not path.endswith((".css", ".js", ".ico")):
-        logger.info("<-- %s %s | %d (%.1f ms) | type=%s", method, path, response.status_code, elapsed_ms, ct_res or "stream")
+    if "text/csv" in response_type:
+        response_label = "CSV download"
+    elif "text/html" in response_type:
+        response_label = "HTML page"
+    elif "javascript" in response_type:
+        response_label = "JavaScript asset"
+    elif "text/css" in response_type:
+        response_label = "CSS asset"
+    else:
+        response_label = "stream or empty response"
+    if "attachment" in response.headers.get("content-disposition", "").lower():
+        response_label += " (attachment)"
+    logger.info(
+        "HTTP OUT id=%s method=%s path=%s status=%d elapsed_ms=%.1f content_type=%s content_length=%s response=%s",
+        request_id, method, path, response.status_code, elapsed_ms, response_type,
+        response.headers.get("content-length", "unknown"), response_label,
+    )
     return response
 
 app.add_middleware(
@@ -170,12 +244,6 @@ def parse_excel_workbook(raw_bytes: bytes) -> pd.DataFrame:
         if data_df.empty:
             continue
 
-        # Convert numeric columns via _to_float (masks any domain sentinel text -> NaN, preserves text/ID columns)
-        for j, col_name in enumerate(headers):
-            dt = lay["dtypes"][j]
-            if dt in ("int", "float"):
-                data_df[col_name] = data_df[col_name].map(llm_service._to_float)
-
         # Guard against any stray summary/footer labels in the first column
         first_col = data_df.columns[0]
         first_vals = data_df[first_col].astype(str).str.strip()
@@ -191,7 +259,26 @@ def parse_excel_workbook(raw_bytes: bytes) -> pd.DataFrame:
     if not all_dfs:
         return pd.DataFrame()
 
-    return pd.concat(all_dfs, ignore_index=True)
+    final_df = pd.concat(all_dfs, ignore_index=True)
+
+    # Full-workbook numeric & sentinel coercion: if >= 50% of non-null values across
+    # all sheets are numeric, coerce the column with _to_float so any sheet-level
+    # sentinel strings (e.g. 'Invalid', 'Pw.Off', 'N/A', '--') become NaN, while
+    # genuine text/ID columns (0% numeric) are preserved intact.
+    for col in final_df.columns:
+        s = final_df[col]
+        if pd.api.types.is_datetime64_any_dtype(s) or pd.api.types.is_numeric_dtype(s):
+            continue
+        nn = s.dropna()
+        if nn.empty:
+            continue
+        if sum(llm_service._ctype(v) == "d" for v in nn.head(30)) / min(len(nn), 30) >= 0.8:
+            continue
+        converted = nn.map(llm_service._to_float)
+        if converted.notna().mean() >= 0.5:
+            final_df[col] = s.map(llm_service._to_float)
+
+    return final_df
 
 
 def clean_dcr_excel(raw_bytes: bytes) -> pd.DataFrame:
@@ -203,12 +290,12 @@ def _read_any(filename: str, raw: bytes) -> pd.DataFrame:
     name = filename.lower()
 
     if name.endswith(".csv"):
-        df = pd.read_csv(io.BytesIO(raw))
+        df = pd.read_csv(io.StringIO(llm_service._decode(raw)), sep=None, engine="python")
         df.columns = [standardize_col_name(c, keep_units=True) for c in df.columns]
         return df
 
     if name.endswith(".tsv"):
-        df = pd.read_csv(io.BytesIO(raw), sep="\t")
+        df = pd.read_csv(io.StringIO(llm_service._decode(raw)), sep="\t")
         df.columns = [standardize_col_name(c, keep_units=True) for c in df.columns]
         return df
 
@@ -463,19 +550,14 @@ def merge(session_id: str, body: MergeBody):
             how=body.how or "outer", suffixes=("_a", "_b"),
         )
 
-        # Coalesce overlapping columns that differed only by _a / _b suffix
+        # Coalesce only columns pandas suffixed because they existed in both inputs.
+        # A natural name ending in _a/_b (e.g. value_a) must remain untouched.
         cols_to_drop = []
-        # Coalesce overlapping columns: e.g. RG_BHATAGAON_a + RG_BHATAGAON_b → RG_BHATAGAON
-        import re as _re
-        cols_to_drop = []
-        for col in list(merged.columns):
-            # Only match columns that end EXACTLY with _a or _b (not _0.0 or other suffixes)
-            if _re.search(r'_a$', col):
-                base = col[:-2]
-                col_b_pair = f"{base}_b"
-                if col_b_pair in merged.columns:
-                    merged[base] = merged[col].combine_first(merged[col_b_pair])
-                    cols_to_drop.extend([col, col_b_pair])
+        for base in set(df_a.columns).intersection(df_b.columns):
+            col_a_pair, col_b_pair = f"{base}_a", f"{base}_b"
+            if col_a_pair in merged.columns and col_b_pair in merged.columns:
+                merged[base] = merged[col_a_pair].combine_first(merged[col_b_pair])
+                cols_to_drop.extend([col_a_pair, col_b_pair])
 
         if cols_to_drop:
             merged = merged.drop(columns=cols_to_drop)
@@ -599,6 +681,42 @@ def download(session_id: str, filename: str):
         media_type="text/csv",
         headers={"Content-Disposition": f'attachment; filename="{out_name}"'},
     )
+
+
+@app.get("/api/download-merged/{session_id}/{filename:path}")
+def download_merged(session_id: str, filename: str):
+    """Download a just-joined/concatenated dataset without marking it cleaned."""
+    try:
+        df = sess.get_df(session_id, filename)
+    except KeyError as e:
+        raise HTTPException(404, str(e))
+    buf = io.StringIO()
+    df.to_csv(buf, index=False)
+    out_name = Path(filename).stem + ".csv"
+    return StreamingResponse(
+        iter([buf.getvalue()]),
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="{out_name}"'},
+    )
+
+
+@app.get("/api/preview/{session_id}/{filename:path}")
+def preview_file(session_id: str, filename: str, limit: int = 100):
+    """Return a small, read-only table preview for an uploaded or merged file."""
+    try:
+        df = sess.get_df(session_id, filename)
+    except KeyError as e:
+        raise HTTPException(404, str(e))
+    limit = max(1, min(limit, 100))
+    rows = json.loads(df.head(limit).to_json(orient="records", date_format="iso", force_ascii=False))
+    return {
+        "filename": filename,
+        "total_rows": len(df),
+        "total_columns": len(df.columns),
+        "preview_rows": len(rows),
+        "columns": [str(column) for column in df.columns],
+        "rows": rows,
+    }
 
 
 @app.get("/api/download-log/{session_id}")

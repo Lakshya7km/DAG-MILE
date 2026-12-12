@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>DAG-MILE — Intelligent Dataset Preparation</title>
-<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="style.css?v=3">
 </head>
 <body>
   <div class="app">
@@ -29,7 +29,7 @@
       <!-- STEP 1: UPLOAD -->
       <section class="panel" id="panel-upload">
         <h2>📁 Upload your datasets</h2>
-        <div class="dropzone" id="dropzone">
+        <div class="dropzone" id="dropzone" role="button" tabindex="0" aria-label="Choose a folder or drop dataset files">
           <p><strong>Drop files or select a folder</strong></p>
           <p class="muted">CSV • XLSX • XLS • XLSB • XLSM • JSON • TSV • ODS</p>
           <input
@@ -105,8 +105,13 @@
             <input type="text" id="mergeName" placeholder="merged_dataset.csv">
             <button class="btn secondary" id="mergeBtn">Merge</button>
           </div>
-          <div id="unitConflictBox" class="hidden" style="margin-top:10px;padding:12px;border:1px solid #f59e0b;border-radius:8px;background:#fffbeb;"></div>
+          <div id="unitConflictBox" class="unit-conflict-box hidden"></div>
           <p class="muted" id="mergeStatus"></p>
+          <div class="merge-output-actions">
+            <button class="btn secondary hidden" id="previewMergedBtn" type="button">Preview merged CSV</button>
+            <button class="btn secondary hidden" id="downloadMergedBtn" type="button">Download merged CSV</button>
+          </div>
+          <div id="csvPreview" class="csv-preview hidden" aria-live="polite"></div>
         </div>
 
         <div class="actions">
@@ -124,12 +129,13 @@
         </div>
 
         <div class="quality-summary" id="qualitySummary"></div>
+        <p class="muted review-guidance">“Needs review” columns stay unchanged until you decide how to handle their mixed values. “Protected” columns are likely identifiers and are not scaled or encoded by default.</p>
 
         <div class="table-wrap">
           <table id="suggestTable">
             <thead>
               <tr>
-                <th>Column</th><th>Type</th><th>Missing</th><th>Missing action</th>
+                <th>Column</th><th>Type</th><th>Review</th><th>Missing</th><th>Missing action</th>
                 <th>Outliers</th><th>Outlier action</th><th>Encode</th><th>Scale</th>
               </tr>
             </thead>
@@ -163,6 +169,6 @@
     </main>
   </div>
 
-  <script src="app.js"></script>
+<script src="app.js?v=3"></script>
 </body>
 </html>

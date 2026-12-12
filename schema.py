@@ -2,12 +2,22 @@
 Schema analysis, feature type inference, and relationship/conflict detector.
 """
 from typing import Any, Dict, List
+import re
 import pandas as pd
 import numpy as np
 
-def infer_feature_type(series: pd.Series) -> str:
+_IDENTIFIER_NAME = re.compile(
+    r"(^|[^a-z])(id|identifier|uuid|guid|code|key|sku|ref|reference|serial)([^a-z]|$)",
+    re.I,
+)
+
+def infer_feature_type(series: pd.Series, column_name: str = "") -> str:
     if series.empty:
         return "text"
+
+    # Names are a useful domain-neutral signal; IDs must not be scaled as measurements.
+    if _IDENTIFIER_NAME.search(str(column_name)):
+        return "identifier"
     
     # Check numeric
     if pd.api.types.is_numeric_dtype(series):
@@ -23,7 +33,12 @@ def infer_feature_type(series: pd.Series) -> str:
     # Try parsing datetime if string
     if series.dtype == "object":
         non_na = series.dropna()
-        if not non_na.empty and len(non_na) > 5:
+        if len(non_na) >= 3:
+            trimmed = non_na.astype(str).str.strip()
+            numeric_ratio = pd.to_numeric(trimmed, errors="coerce").notna().mean()
+            if 0.5 <= numeric_ratio < 0.95:
+                return "mixed_numeric"
+        if len(non_na) > 5:
             sample = non_na.head(20)
             try:
                 pd.to_datetime(sample, format="mixed", errors="raise")
@@ -58,7 +73,7 @@ def profile_dataframe(df: pd.DataFrame) -> Dict[str, Any]:
     columns_info = []
     for col in df.columns:
         s = df[col]
-        ftype = infer_feature_type(s)
+        ftype = infer_feature_type(s, str(col))
         missing = int(s.isna().sum())
         columns_info.append({
             "column": str(col),

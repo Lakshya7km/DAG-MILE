@@ -10,7 +10,21 @@ from sklearn.preprocessing import MinMaxScaler, OneHotEncoder, StandardScaler
 from schema import infer_feature_type
 
 
+def _trim_text_values(df: pd.DataFrame) -> Tuple[pd.DataFrame, Dict[str, int]]:
+    out = df.copy()
+    changed: Dict[str, int] = {}
+    for col in out.select_dtypes(include=["object", "string"]).columns:
+        original = out[col]
+        trimmed = original.map(lambda v: v.strip() if isinstance(v, str) else v)
+        count = int(sum(isinstance(a, str) and a != b for a, b in zip(original, trimmed)))
+        if count:
+            out[col] = trimmed
+            changed[col] = count
+    return out, changed
+
+
 def suggest_actions(df: pd.DataFrame) -> Dict[str, Any]:
+    df, _ = _trim_text_values(df)
     n_rows = len(df)
     dup_count = int(df.duplicated().sum())
     column_suggestions = []
@@ -18,7 +32,7 @@ def suggest_actions(df: pd.DataFrame) -> Dict[str, Any]:
 
     for col in df.columns:
         s = df[col]
-        ftype = infer_feature_type(s)
+        ftype = infer_feature_type(s, str(col))
         missing = int(s.isna().sum())
         suggestion: Dict[str, Any] = {
             "column": col,
@@ -47,7 +61,10 @@ def suggest_actions(df: pd.DataFrame) -> Dict[str, Any]:
             suggestion["encode"] = "onehot" if nunique <= 15 else "label"
         elif ftype == "identifier":
             suggestion["missing_strategy"] = "none"
-            suggestion["note"] = "Looks like an identifier — usually excluded from scaling/encoding."
+            suggestion["note"] = "Likely identifier; scaling and encoding are disabled by default."
+        elif ftype == "mixed_numeric":
+            suggestion["missing_strategy"] = "none"
+            suggestion["note"] = "Mostly numeric with text values; review before converting or encoding."
         else:  # text / datetime
             suggestion["missing_strategy"] = "none"
 
@@ -66,7 +83,9 @@ def apply_preprocessing(
     df: pd.DataFrame, config: Dict[str, Any]
 ) -> Tuple[pd.DataFrame, List[str]]:
     log: List[str] = []
-    out = df.copy()
+    out, trimmed_counts = _trim_text_values(df)
+    for col, count in trimmed_counts.items():
+        log.append(f"✓ {col}: surrounding whitespace trimmed in {count} values")
 
     # 1. Duplicates
     if config.get("drop_duplicates"):

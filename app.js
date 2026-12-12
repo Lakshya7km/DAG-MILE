@@ -4,6 +4,7 @@ const state = {
   sessionId: null,
   pendingFiles: [],
   uploadedFiles: [],
+  lastMergedFile: null,
   relationships: [],
   resolutions: {},
   currentPreprocessFile: null,
@@ -12,6 +13,11 @@ const state = {
 
 function $(sel) { return document.querySelector(sel); }
 function $all(sel) { return Array.from(document.querySelectorAll(sel)); }
+function escapeHtml(value) {
+  return String(value ?? "").replace(/[&<>"']/g, ch => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  })[ch]);
+}
 
 async function api(path, options = {}) {
   const res = await fetch(`${API_BASE}${path}`, options);
@@ -50,6 +56,12 @@ const dropzone = $("#dropzone");
 const fileInput = $("#fileInput");
 
 dropzone.addEventListener("click", () => fileInput.click());
+dropzone.addEventListener("keydown", e => {
+  if (e.key === "Enter" || e.key === " ") {
+    e.preventDefault();
+    fileInput.click();
+  }
+});
 dropzone.addEventListener("dragover", e => { e.preventDefault(); dropzone.classList.add("dragover"); });
 dropzone.addEventListener("dragleave", () => dropzone.classList.remove("dragover"));
 dropzone.addEventListener("drop", e => {
@@ -57,7 +69,10 @@ dropzone.addEventListener("drop", e => {
   dropzone.classList.remove("dragover");
   addPendingFiles(e.dataTransfer.files);
 });
-fileInput.addEventListener("change", () => addPendingFiles(fileInput.files));
+fileInput.addEventListener("change", () => {
+  addPendingFiles(fileInput.files);
+  fileInput.value = "";
+});
 
 function addPendingFiles(fileList) {
   const allowed = [".csv", ".tsv", ".xlsx", ".xls", ".xlsm", ".xlsb", ".json", ".ods"];
@@ -78,7 +93,7 @@ function renderPendingFiles() {
   ul.innerHTML = "";
   state.pendingFiles.forEach((f, i) => {
     const li = document.createElement("li");
-    li.innerHTML = `<span>${f.name}</span>`;
+    li.innerHTML = `<span>${escapeHtml(f.name)}</span>`;
     const rm = document.createElement("button");
     rm.textContent = "✕";
     rm.addEventListener("click", () => {
@@ -131,7 +146,7 @@ async function runAnalysis() {
   for (const [fname, p] of Object.entries(data.profiles)) {
     const tr = document.createElement("tr");
     tr.innerHTML = `
-      <td class="mono-cell">${fname}</td>
+      <td class="mono-cell">${escapeHtml(fname)}</td>
       <td class="mono-cell">${p.n_rows.toLocaleString()} × ${p.n_cols}</td>
       <td>${p.missing_cells_pct}%</td>
       <td>${p.duplicate_rows} (${p.duplicate_pct}%)</td>
@@ -203,18 +218,18 @@ function renderAiMatches(data) {
 
     let mappingLines = "";
     for (const [fname, col] of Object.entries(m.columns_by_file || {})) {
-      mappingLines += `<div><strong>${fname}</strong> → <code>${col}</code></div>`;
+      mappingLines += `<div><strong>${escapeHtml(fname)}</strong> → <code>${escapeHtml(col)}</code></div>`;
     }
 
     card.innerHTML = `
       <div class="ai-match-header">
         <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
           <input type="checkbox" class="ai-match-checkbox" data-match-idx="${idx}" ${defaultChecked}>
-          <span class="ai-match-title">Canonical: <code>${m.canonical_name}</code></span>
+          <span class="ai-match-title">Canonical: <code>${escapeHtml(m.canonical_name)}</code></span>
         </label>
         <span class="ai-match-conf">${confPct}% match</span>
       </div>
-      <div class="ai-match-reason">${m.reason || "Semantic synonym identified across files."}</div>
+      <div class="ai-match-reason">${escapeHtml(m.reason || "Semantic synonym identified across files.")}</div>
       <div class="ai-match-mapping">${mappingLines}</div>
     `;
     resBox.appendChild(card);
@@ -302,10 +317,10 @@ function renderConflicts() {
 
     card.innerHTML = `
       <div class="headline">${headlineText}</div>
-      <div class="cols">${r.file_a} → ${r.column_a}  /  ${r.file_b} → ${r.column_b}${r.files_count > 2 ? ` · present in ${r.files_count} files` : ""}</div>
-      <div class="note">${r.note}</div>
-      <div class="confidence">Recommendation: <strong>${r.recommendation}</strong> · Confidence: ${Math.round(r.confidence * 100)}%</div>
-      <div class="row-actions" data-key="${key}"></div>
+      <div class="cols">${escapeHtml(r.file_a)} → ${escapeHtml(r.column_a)}  /  ${escapeHtml(r.file_b)} → ${escapeHtml(r.column_b)}${r.files_count > 2 ? ` · present in ${r.files_count} files` : ""}</div>
+      <div class="note">${escapeHtml(r.note)}</div>
+      <div class="confidence">Recommendation: <strong>${escapeHtml(r.recommendation)}</strong> · Confidence: ${Math.round(r.confidence * 100)}%</div>
+      <div class="row-actions" data-key="${escapeHtml(key)}"></div>
     `;
 
     const actions = card.querySelector(".row-actions");
@@ -398,6 +413,12 @@ async function executeMerge(body) {
     conflictBox.classList.add("hidden");
     conflictBox.innerHTML = "";
     state.uploadedFiles.push(res.new_file);
+    state.lastMergedFile = res.new_file.filename;
+    const previewMergedBtn = $("#previewMergedBtn");
+    previewMergedBtn.classList.remove("hidden");
+    const downloadMergedBtn = $("#downloadMergedBtn");
+    downloadMergedBtn.classList.remove("hidden");
+    downloadMergedBtn.title = `Download ${res.new_file.filename} before preprocessing`;
     status.textContent = `✓ Created ${res.new_file.filename} (${res.new_file.rows} rows × ${res.new_file.cols} cols)`;
     populateMergeSelectors();
     await runAnalysis();
@@ -418,14 +439,14 @@ function renderUnitConflicts(baseBody, conflicts) {
 
   conflicts.forEach(c => {
     const row = document.createElement("div");
-    row.style.marginBottom = "10px";
-    const opts = c.available_actions.map(a => `<option value="${a.action}">${a.label}</option>`).join("");
+    row.className = "unit-conflict-row";
+    const opts = c.available_actions.map(a => `<option value="${escapeHtml(a.action)}">${escapeHtml(a.label)}</option>`).join("");
     row.innerHTML = `
-      <div style="font-size:0.9rem;margin-bottom:4px;">
-        <strong>${c.base_name}</strong>: <code>${c.col_a}</code> (${c.unit_a}) vs <code>${c.col_b}</code> (${c.unit_b})
+      <div class="unit-conflict-description">
+        <strong>${escapeHtml(c.base_name)}</strong>: <code>${escapeHtml(c.col_a)}</code> (${escapeHtml(c.unit_a)}) vs <code>${escapeHtml(c.col_b)}</code> (${escapeHtml(c.unit_b)})
         ${!c.convertible ? `<span class="muted"> — non-convertible units</span>` : ""}
       </div>
-      <select class="unit-resolution-select" data-base-key="${c.base_key}" style="width:100%;padding:6px;">
+      <select class="unit-resolution-select" data-base-key="${escapeHtml(c.base_key)}">
         ${opts}
       </select>
     `;
@@ -461,8 +482,59 @@ $("#mergeBtn").addEventListener("click", async () => {
   await executeMerge(body);
 });
 
+$("#downloadMergedBtn").addEventListener("click", () => {
+  if (!state.lastMergedFile) return;
+  window.open(`${API_BASE}/api/download-merged/${state.sessionId}/${encodeURIComponent(state.lastMergedFile)}`, "_blank");
+});
+
+$("#previewMergedBtn").addEventListener("click", async () => {
+  if (!state.lastMergedFile) return;
+  const preview = $("#csvPreview");
+  preview.classList.remove("hidden");
+  preview.textContent = "Loading preview…";
+  try {
+    const filename = encodeURIComponent(state.lastMergedFile);
+    const result = await api(`/api/preview/${state.sessionId}/${filename}?limit=100`);
+    const heading = document.createElement("div");
+    heading.className = "csv-preview-heading";
+    const title = document.createElement("strong");
+    title.textContent = `${result.filename} — first ${result.preview_rows} of ${result.total_rows} rows`;
+    const close = document.createElement("button");
+    close.className = "btn ghost";
+    close.type = "button";
+    close.textContent = "Close preview";
+    close.addEventListener("click", () => preview.classList.add("hidden"));
+    heading.append(title, close);
+
+    const wrap = document.createElement("div");
+    wrap.className = "csv-preview-table-wrap";
+    const table = document.createElement("table");
+    const thead = table.createTHead().insertRow();
+    result.columns.forEach(column => {
+      const th = document.createElement("th");
+      th.textContent = column;
+      thead.appendChild(th);
+    });
+    const tbody = table.createTBody();
+    result.rows.forEach(record => {
+      const tr = tbody.insertRow();
+      result.columns.forEach(column => {
+        const td = tr.insertCell();
+        td.textContent = record[column] == null ? "—" : String(record[column]);
+      });
+    });
+    wrap.appendChild(table);
+    preview.replaceChildren(heading, wrap);
+  } catch (err) {
+    preview.textContent = `Preview failed: ${err.message}`;
+  }
+});
+
 $("#toPreprocessBtn").addEventListener("click", async () => {
   fillSelect($("#preprocessFileSelect"), state.uploadedFiles.map(f => f.filename));
+  if (state.lastMergedFile && state.uploadedFiles.some(f => f.filename === state.lastMergedFile)) {
+    $("#preprocessFileSelect").value = state.lastMergedFile;
+  }
   state.currentPreprocessFile = $("#preprocessFileSelect").value;
   await loadSuggestions();
   showStep("preprocess");
@@ -517,10 +589,14 @@ function renderSuggestTable(data) {
     const outlierCell = col.outlier_count !== undefined
       ? (col.outlier_count > 0 ? `${col.outlier_count} (${col.outlier_pct}%)` : "—")
       : "—";
+    const reviewCell = col.feature_type === "mixed_numeric"
+      ? `<span class="review-flag" title="${escapeHtml(col.note || "Review values before changing this column type.")}">Needs review</span>`
+      : col.feature_type === "identifier" ? `<span class="review-note" title="${escapeHtml(col.note || "Scaling and encoding are disabled by default.")}">Protected</span>` : "—";
 
     tr.innerHTML = `
-      <td class="mono-cell">${col.column}</td>
-      <td class="mono-cell">${col.feature_type}</td>
+      <td class="mono-cell">${escapeHtml(col.column)}</td>
+      <td class="mono-cell">${escapeHtml(col.feature_type)}</td>
+      <td>${reviewCell}</td>
       <td>${missingCell}</td>
       <td>${selectHtml("missing", MISSING_OPTIONS[col.feature_type] || ["none"], col.missing_strategy || "none")}</td>
       <td>${outlierCell}</td>

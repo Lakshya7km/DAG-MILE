@@ -263,7 +263,11 @@ def _is_unit_like(t: str) -> bool:
 # Loading (one pass, any format)
 # ----------------------------------------------------------------------------------------
 def _decode(raw: bytes) -> str:
-    for enc in ("utf-8-sig", "utf-16", "cp1252", "latin-1"):
+    # Only use UTF-16 when a BOM identifies it; otherwise arbitrary legacy bytes
+    # can decode as gibberish without raising an exception.
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16")
+    for enc in ("utf-8-sig", "cp1252", "latin-1"):
         try:
             return raw.decode(enc)
         except Exception:
